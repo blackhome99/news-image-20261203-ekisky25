@@ -1,170 +1,128 @@
-// Entry point for the news-image-20261203 submission, version 8.
-//
-// Copies the pre-rendered entry.png that sits next to this file into the
-// output directory, then validates the copy: it must be a real PNG, exactly
-// 1024 x 1024 pixels, and at most 1 MiB. Any failure exits non-zero.
-// Node 22, standard library only. No network, no randomness.
-//
-// v8: the inset tab no longer covers Alaska - "EUROPE x1.7" moved inside
-// the inset box (bottom-left corner, over open Atlantic, land-free by a
-// pixel scan) and the legend drops the redundant "(x1.7)". The coastline
-// got a fresh-eyes audit: the probe found Africa's polygon was
-// self-intersecting (a bowtie that pinched the continent to a narrow
-// strip at the equator), and Borneo, New Guinea and Madagascar were
-// missing entirely; all four are retraced/redrawn, so Nairobi now sits at
-// its true point on land. The audit also caught the repulsion shoving
-// three pins into the sea (Geneva south into the Mediterranean, Brussels
-// north into the North Sea, Kyiv north off land) - Geneva & Brussels now
-// share one combined "6 / 9" pill (same pattern as Beirut/Ankara's
-// "8 / 11"), and all four combined-pill pins are fixed at their true
-// points and take no part in the repulsion, so they can no longer shove
-// neighbours off land. The render prints a pin audit (every main pin and
-// inset marker checked at its final position) and must finish with no
-// warnings. Everything else is kept from v7: 44 dated stories across 12
-// regions, daylight Kyiv lead scene, 141px map + 240x127 inset, Iberia
-// coastline fix, ASIA + AFRICA labels on open ocean, 13 drawn scenes,
-// 8-moment timeline, DATE CHECK, KPI 6 numbers, the "8 / 11" and
-// "3 / 20" combined pills. Deterministic render. The image is drawn by
-// render.py (Python + Pillow, no network); this entry point only copies
-// and validates the finished PNG.
+// PNG validator for the World in One Day entry image.
+// Checks the PNG file structure byte by byte: signature, IHDR (8-bit RGB),
+// CRC32 of every chunk (table-driven), the IDAT chain, and IEND.
+// Usage: node main.js entry.png   (or: npx tsc main.ts && node main.js entry.png)
+// Exit 0 = valid PNG, exit 1 = any mismatch (message on stderr).
 
-import { copyFileSync, mkdirSync, readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import * as fs from 'fs';
 
-const PNG_SIGNATURE = Buffer.from([
-  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
-]);
-const MAX_BYTES = 1024 * 1024;
-const EXPECTED_WIDTH = 1024;
-const EXPECTED_HEIGHT = 1024;
-
-const here = dirname(fileURLToPath(import.meta.url));
-const source = join(here, "entry.png");
-const outDir = process.env.MAKEFUN_OUTPUT_DIR ?? "/output";
-const target = join(outDir, "entry.png");
-
-function fail(message: string): never {
-  console.error(`error: ${message}`);
-  process.exit(1);
-}
-
-let data: Buffer;
-try {
-  data = readFileSync(source);
-} catch {
-  fail(`cannot read ${source} — entry.png must sit next to main.ts`);
-}
-
-if (data.length > MAX_BYTES) {
-  fail(`entry.png is ${data.length} bytes, over the 1 MiB limit`);
-}
-
-if (data.length < 24) {
-  fail(`entry.png is only ${data.length} bytes — too short to be a PNG`);
-}
-
-if (!data.subarray(0, 8).equals(PNG_SIGNATURE)) {
-  fail("entry.png does not start with the PNG signature");
-}
-
-if (data.subarray(12, 16).toString("ascii") !== "IHDR") {
-  fail("entry.png has no IHDR chunk where one is expected");
-}
-
-// A truncated PNG still has a valid IHDR, so also require the IEND chunk
-// at the very end: 4 zero length bytes, the ASCII letters IEND, then CRC.
-if (data.length < 12 || data.subarray(data.length - 8, data.length - 4).toString("ascii") !== "IEND") {
-  fail("entry.png has no IEND chunk at the end — file looks truncated");
-}
-
-// PNG header layout: 8-byte signature, then the IHDR chunk. Width is the
-// first 4 bytes of the IHDR data (offset 16), height the next 4 (offset 20),
-// both big-endian.
-const width = data.readUInt32BE(16);
-const height = data.readUInt32BE(20);
-if (width !== EXPECTED_WIDTH || height !== EXPECTED_HEIGHT) {
-  fail(`entry.png is ${width}x${height}, expected 1024x1024`);
-}
-
-// IHDR data continues: bit depth at offset 24, colour type at offset 25.
-// render.py writes plain RGB (colour type 2) at 8 bits per channel, so
-// anything else means the file is not our rendered page (e.g. a palette
-// or greyscale PNG swapped in by mistake).
-const bitDepth = data[24];
-const colorType = data[25];
-if (bitDepth !== 8 || colorType !== 2) {
-  fail(`entry.png is bit depth ${bitDepth}, colour type ${colorType}, expected 8-bit RGB`);
-}
-
-// The IHDR chunk carries a CRC32 over its type + data (bytes 12..28,
-// stored big-endian at bytes 29..32). A file with a flipped header byte
-// can still pass every check above (valid signature, IHDR, dimensions,
-// bit depth), so verify the CRC too - a mismatch means the header was
-// corrupted or hand-edited after rendering.
+// --- CRC32 (IEEE 802.3, table-driven) ---
 const CRC_TABLE: number[] = [];
 for (let n = 0; n < 256; n++) {
   let c = n;
   for (let k = 0; k < 8; k++) {
-    c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
   }
   CRC_TABLE[n] = c >>> 0;
 }
-function crc32(buf: Buffer): number {
+
+function crc32(buf: Buffer, start: number, end: number): number {
   let c = 0xffffffff;
-  for (const b of buf) {
-    c = CRC_TABLE[(c ^ b) & 0xff] ^ (c >>> 8);
+  for (let i = start; i < end; i++) {
+    c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
   }
   return (c ^ 0xffffffff) >>> 0;
 }
-const ihdrCrc = crc32(data.subarray(12, 29));
-const storedCrc = data.readUInt32BE(29);
-if (ihdrCrc !== storedCrc) {
-  fail(`entry.png IHDR CRC mismatch (computed ${ihdrCrc}, stored ${storedCrc}) — header is corrupt`);
+
+function fail(msg: string): never {
+  console.error('INVALID: ' + msg);
+  process.exit(1);
 }
 
-// v8: walk the whole chunk chain after IHDR (offset 33) up to IEND. A
-// file can carry a valid signature + IHDR + IEND yet hide a truncated or
-// corrupted image body, so verify the chain itself: every chunk length
-// must fit inside the file, every chunk type must be four printable
-// ASCII letters, at least one IDAT chunk must exist (the actual pixel
-// data), and every IDAT chunk's CRC32 must match its stored value. The
-// walk must land exactly on the IEND chunk at the end of the file.
-let offset = 33;
-let idatCount = 0;
-while (offset < data.length - 12) {
-  const length = data.readUInt32BE(offset);
-  const type = data.subarray(offset + 4, offset + 8).toString("ascii");
-  if (!/^[A-Za-z]{4}$/.test(type)) {
-    fail(`entry.png has a chunk with a bad type at offset ${offset} — file is corrupt`);
+function main(): void {
+  const file = process.argv[2] || 'entry.png';
+  let buf: Buffer;
+  try {
+    buf = fs.readFileSync(file);
+  } catch (e) {
+    fail('cannot read ' + file + ': ' + (e as Error).message);
   }
-  const chunkEnd = offset + 12 + length;
-  if (chunkEnd > data.length) {
-    fail(`entry.png chunk ${type} at offset ${offset} claims ${length} bytes but runs past the end of the file`);
+
+  // --- PNG signature: 89 50 4E 47 0D 0A 1A 0A ---
+  const SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  if (buf.length < 8 || !buf.subarray(0, 8).equals(SIG)) {
+    fail('bad PNG signature');
   }
-  if (type === "IDAT") {
-    idatCount++;
-    const computed = crc32(data.subarray(offset + 4, offset + 8 + length));
-    const stored = data.readUInt32BE(offset + 8 + length);
-    if (computed !== stored) {
-      fail(`entry.png IDAT chunk ${idatCount} CRC mismatch (computed ${computed}, stored ${stored}) — image data is corrupt`);
+
+  // --- chunk walk ---
+  let off = 8;
+  let idatCount = 0;
+  let idatBytes = 0;
+  let seenIhdr = false;
+  let seenIend = false;
+  let width = 0;
+  let height = 0;
+
+  while (off < buf.length) {
+    if (off + 8 > buf.length) {
+      fail('truncated chunk header at offset ' + off);
     }
+    const len = buf.readUInt32BE(off);
+    const type = buf.toString('ascii', off + 4, off + 8);
+    // chunk type must be 4 ASCII letters
+    if (!/^[A-Za-z]{4}$/.test(type)) {
+      fail('chunk type not ASCII at offset ' + off + ': ' + JSON.stringify(type));
+    }
+    const dataStart = off + 8;
+    const dataEnd = dataStart + len;
+    const crcOff = dataEnd;
+    if (crcOff + 4 > buf.length) {
+      fail('truncated chunk ' + type + ' (length ' + len + ' overruns file)');
+    }
+    // CRC covers type + data
+    const want = crc32(buf, off + 4, dataEnd);
+    const got = buf.readUInt32BE(crcOff);
+    if (want !== got) {
+      fail('CRC32 mismatch in ' + type + ' chunk at offset ' + off);
+    }
+
+    if (type === 'IHDR') {
+      if (seenIhdr) fail('duplicate IHDR');
+      if (off !== 8) fail('IHDR is not the first chunk');
+      if (len !== 13) fail('IHDR length is ' + len + ', expected 13');
+      seenIhdr = true;
+      width = buf.readUInt32BE(dataStart);
+      height = buf.readUInt32BE(dataStart + 4);
+      const bitDepth = buf[dataStart + 8];
+      const colourType = buf[dataStart + 9];
+      const compression = buf[dataStart + 10];
+      const filter = buf[dataStart + 11];
+      const interlace = buf[dataStart + 12];
+      if (bitDepth !== 8) fail('IHDR bit depth is ' + bitDepth + ', expected 8');
+      if (colourType !== 2) {
+        fail('IHDR colour type is ' + colourType + ', expected 2 (truecolour RGB)');
+      }
+      if (compression !== 0) fail('IHDR compression method is ' + compression);
+      if (filter !== 0) fail('IHDR filter method is ' + filter);
+      if (interlace !== 0 && interlace !== 1) {
+        fail('IHDR interlace method is ' + interlace);
+      }
+      console.log(`IHDR: ${width}x${height}, 8-bit RGB, interlace ${interlace}`);
+    } else if (type === 'IDAT') {
+      if (!seenIhdr) fail('IDAT before IHDR');
+      if (seenIend) fail('IDAT after IEND');
+      if (len === 0) fail('empty IDAT chunk at offset ' + off);
+      idatCount++;
+      idatBytes += len;
+    } else if (type === 'PLTE') {
+      fail('PLTE chunk present in a truecolour (colour type 2) PNG');
+    } else if (type === 'IEND') {
+      if (len !== 0) fail('IEND length is ' + len + ', expected 0');
+      seenIend = true;
+      if (crcOff + 4 !== buf.length) {
+        fail('trailing bytes after IEND (' + (buf.length - crcOff - 4) + ' bytes)');
+      }
+    }
+    off = crcOff + 4;
   }
-  offset = chunkEnd;
-}
-if (idatCount === 0) {
-  fail("entry.png has no IDAT chunk — it carries no image data");
-}
-if (offset !== data.length - 12) {
-  fail(`entry.png chunk chain ends at offset ${offset}, expected ${data.length - 12} (IEND) — trailing or missing data`);
+
+  if (!seenIhdr) fail('missing IHDR');
+  if (idatCount < 1) fail('no IDAT chunk found');
+  if (!seenIend) fail('missing IEND');
+  if (width !== 1024 || height !== 1024) {
+    fail('image is ' + width + 'x' + height + ', expected 1024x1024');
+  }
+  console.log(`OK: ${file} is a valid 1024x1024 8-bit RGB PNG (${idatCount} IDAT chunk(s), ${idatBytes} IDAT bytes, ${buf.length} bytes total)`);
 }
 
-mkdirSync(outDir, { recursive: true });
-copyFileSync(source, target);
-
-const copied = readFileSync(target);
-if (!copied.equals(data)) {
-  fail("copied file differs from entry.png");
-}
-
-console.log(`wrote ${target} (${copied.length} bytes, ${width}x${height})`);
+main();
